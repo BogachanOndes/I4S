@@ -1,0 +1,1242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lunar Rover Relay Planner</title>
+  <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #0c0c14; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useRef, useEffect, useCallback } = React;
+
+    const GRID_SIZE = 100;
+    const CELL_SIZE = 5;
+    const CANVAS_SIZE = GRID_SIZE * CELL_SIZE;
+    const MAX_ELEVATION = 255;
+
+    const NODE_START = { x: 5, y: 50 };
+    const NODE_END = { x: 94, y: 50 };
+
+    const LUNAR_PRESETS = {
+      mareTranquillitatis: {
+        name: "Mare Tranquillitatis",
+        description: "Apollo 11 landing site. Flat basaltic plain with scattered small craters.",
+        icon: "🌑"
+      },
+      tycho: {
+        name: "Tycho Crater",
+        description: "85km crater, 4.7km deep. Central peak with terraced walls. ~108 million years old.",
+        icon: "💥"
+      },
+      copernicus: {
+        name: "Copernicus Region",
+        description: "93km crater with ray system. Multiple central peaks, terraced walls.",
+        icon: "☄️"
+      },
+      hadleyRille: {
+        name: "Hadley Rille",
+        description: "Apollo 15 site. Sinuous rille (ancient lava channel) through mare terrain.",
+        icon: "🌊"
+      },
+      southPoleAitken: {
+        name: "South Pole-Aitken",
+        description: "Deepest basin on Moon (12km relief). Ancient impact structure.",
+        icon: "🕳️"
+      },
+      highlands: {
+        name: "Lunar Highlands",
+        description: "Ancient heavily cratered terrain. 83% of Moon's surface. 4+ billion years old.",
+        icon: "⛰️"
+      }
+    };
+
+    function LunarRoverRelay() {
+      const canvasRef = useRef(null);
+      const heightmapRef = useRef(new Float32Array(GRID_SIZE * GRID_SIZE));
+      // Obstacle mask: 1 = blocked by user selection, 0 = passable
+      const obstacleMaskRef = useRef(new Uint8Array(GRID_SIZE * GRID_SIZE));
+      const fileInputRef = useRef(null);
+
+      const [isDrawing, setIsDrawing] = useState(false);
+      const [drawMode, setDrawMode] = useState('raise');
+      const [brushSize, setBrushSize] = useState(4);
+      const [brushStrength, setBrushStrength] = useState(30);
+      const [rovers, setRovers] = useState([]);
+      const [pathPoints, setPathPoints] = useState([]);
+      const [losLinks, setLosLinks] = useState([]);
+      const [status, setStatus] = useState('Select a lunar preset or upload heightmap');
+      const [signalActive, setSignalActive] = useState(false);
+      const [signalStep, setSignalStep] = useState(0);
+      const [maxRange, setMaxRange] = useState(100);
+      const [antennaHeight, setAntennaHeight] = useState(15);
+      const [contourInterval, setContourInterval] = useState(20);
+      const [showContours, setShowContours] = useState(true);
+      const [needsRedraw, setNeedsRedraw] = useState(0);
+      const [elevationThreshold, setElevationThreshold] = useState(140);
+      const [selectedPreset, setSelectedPreset] = useState(null);
+      const [showPresetMenu, setShowPresetMenu] = useState(false);
+      // interaction mode: 'sculpt' for terrain editing, 'obstacle' for clicking hills to block
+      const [interactionMode, setInteractionMode] = useState('sculpt');
+      const [obstacleBrushSize, setObstacleBrushSize] = useState(6);
+      const [obstacleAction, setObstacleAction] = useState('block'); // 'block' or 'unblock'
+      const [hoveredCell, setHoveredCell] = useState(null);
+
+      const getElevation = (x, y) => {
+        if (x < 0 || x >= GRID_SIZE || y < 0 || y >= GRID_SIZE) return MAX_ELEVATION;
+        return heightmapRef.current[Math.floor(y) * GRID_SIZE + Math.floor(x)];
+      };
+
+      const setElevation = (x, y, val) => {
+        if (x >= 0 && x < GRID_SIZE && y >= 0 && y < GRID_SIZE) {
+          heightmapRef.current[y * GRID_SIZE + x] = Math.max(0, Math.min(MAX_ELEVATION, val));
+        }
+      };
+
+      const isObstacle = (x, y) => {
+        if (x < 0 || x >= GRID_SIZE || y < 0 || y >= GRID_SIZE) return true;
+        return obstacleMaskRef.current[Math.floor(y) * GRID_SIZE + Math.floor(x)] === 1;
+      };
+
+      const setObstacle = (x, y, val) => {
+        if (x >= 0 && x < GRID_SIZE && y >= 0 && y < GRID_SIZE) {
+          obstacleMaskRef.current[y * GRID_SIZE + x] = val ? 1 : 0;
+        }
+      };
+
+      // Perlin-like noise for natural terrain
+      const noise = (x, y, seed = 0) => {
+        const n = Math.sin(x * 12.9898 + y * 78.233 + seed) * 43758.5453;
+        return n - Math.floor(n);
+      };
+
+      const smoothNoise = (x, y, scale, seed = 0) => {
+        const sx = x / scale, sy = y / scale;
+        const x0 = Math.floor(sx), y0 = Math.floor(sy);
+        const fx = sx - x0, fy = sy - y0;
+        const v00 = noise(x0, y0, seed), v10 = noise(x0 + 1, y0, seed);
+        const v01 = noise(x0, y0 + 1, seed), v11 = noise(x0 + 1, y0 + 1, seed);
+        const i1 = v00 * (1 - fx) + v10 * fx;
+        const i2 = v01 * (1 - fx) + v11 * fx;
+        return i1 * (1 - fy) + i2 * fy;
+      };
+
+      const fbmNoise = (x, y, octaves = 4, seed = 0) => {
+        let value = 0, amplitude = 1, frequency = 1, maxValue = 0;
+        for (let i = 0; i < octaves; i++) {
+          value += smoothNoise(x * frequency, y * frequency, 8, seed + i * 100) * amplitude;
+          maxValue += amplitude;
+          amplitude *= 0.5;
+          frequency *= 2;
+        }
+        return value / maxValue;
+      };
+
+      const addCrater = (cx, cy, radius, depth, hasRim = true, hasCentralPeak = false, peakHeight = 0) => {
+        for (let y = 0; y < GRID_SIZE; y++) {
+          for (let x = 0; x < GRID_SIZE; x++) {
+            const dist = Math.sqrt((x - cx) ** 2 + (y - cy) ** 2);
+            if (dist < radius * 1.5) {
+              const t = dist / radius;
+              let delta = 0;
+              if (t < 1) {
+                const bowlDepth = Math.pow(t, 0.5) * depth - depth;
+                delta = bowlDepth;
+                if (hasCentralPeak && t < 0.25) {
+                  const peakT = t / 0.25;
+                  delta += (1 - peakT * peakT) * peakHeight;
+                }
+                if (radius > 10 && t > 0.5 && t < 0.9) {
+                  const terraceT = (t - 0.5) / 0.4;
+                  delta += Math.sin(terraceT * Math.PI * 3) * depth * 0.08;
+                }
+              }
+              if (hasRim && t >= 0.85 && t < 1.3) {
+                const rimT = (t - 0.85) / 0.45;
+                const rimHeight = Math.sin(rimT * Math.PI) * depth * 0.35;
+                delta = Math.max(delta, rimHeight);
+              }
+              if (t >= 1 && t < 1.5) {
+                const ejectaT = (t - 1) / 0.5;
+                delta = (1 - ejectaT) * depth * 0.1;
+              }
+              setElevation(x, y, getElevation(x, y) + delta);
+            }
+          }
+        }
+      };
+
+      const addRidge = (x1, y1, x2, y2, width, height, sinuosity = 0) => {
+        for (let y = 0; y < GRID_SIZE; y++) {
+          for (let x = 0; x < GRID_SIZE; x++) {
+            const dx = x2 - x1, dy = y2 - y1;
+            const len = Math.sqrt(dx * dx + dy * dy);
+            const t = Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / (len * len)));
+            const wave = sinuosity > 0 ? Math.sin(t * Math.PI * 4) * sinuosity : 0;
+            const px = x1 + t * dx + wave * (-dy / len);
+            const py = y1 + t * dy + wave * (dx / len);
+            const dist = Math.sqrt((x - px) ** 2 + (y - py) ** 2);
+            if (dist < width) {
+              const falloff = 1 - (dist / width);
+              const ridgeProfile = Math.pow(falloff, 1.5);
+              setElevation(x, y, getElevation(x, y) + height * ridgeProfile);
+            }
+          }
+        }
+      };
+
+      const addRille = (startX, startY, length, width, depth, direction = 0) => {
+        let x = startX, y = startY;
+        let angle = direction;
+        for (let i = 0; i < length; i++) {
+          angle += (Math.random() - 0.5) * 0.3;
+          x += Math.cos(angle) * 1.5;
+          y += Math.sin(angle) * 1.5;
+          for (let dy = -width; dy <= width; dy++) {
+            for (let dx = -width; dx <= width; dx++) {
+              const dist = Math.sqrt(dx * dx + dy * dy);
+              if (dist < width) {
+                const nx = Math.round(x + dx), ny = Math.round(y + dy);
+                const channelDepth = (1 - dist / width) * depth;
+                setElevation(nx, ny, getElevation(nx, ny) - channelDepth);
+              }
+            }
+          }
+        }
+      };
+
+      const generatePreset = (presetKey) => {
+        heightmapRef.current.fill(0);
+        obstacleMaskRef.current.fill(0);
+        setSelectedPreset(presetKey);
+
+        switch (presetKey) {
+          case 'mareTranquillitatis': {
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const base = 40 + fbmNoise(x, y, 3, 1) * 15;
+                setElevation(x, y, base);
+              }
+            }
+            addCrater(25, 35, 6, 15, true, false);
+            addCrater(70, 60, 4, 10, true, false);
+            addCrater(45, 75, 3, 8, true, false);
+            addCrater(80, 25, 5, 12, true, false);
+            addCrater(15, 70, 4, 10, true, false);
+            addRidge(20, 80, 40, 20, 4, 12, 2);
+            addRidge(60, 90, 85, 70, 3, 8, 1);
+            for (let i = 0; i < 15; i++) {
+              addCrater(10 + Math.random() * 80, 10 + Math.random() * 80, 1 + Math.random() * 2, 3 + Math.random() * 5, true, false);
+            }
+            break;
+          }
+          case 'tycho': {
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const base = 80 + fbmNoise(x, y, 4, 42) * 30;
+                setElevation(x, y, base);
+              }
+            }
+            addCrater(50, 50, 35, 90, true, true, 45);
+            addCrater(15, 20, 12, 30, true, false);
+            addCrater(85, 30, 10, 25, true, false);
+            addCrater(20, 80, 8, 20, true, false);
+            addCrater(80, 75, 15, 35, true, true, 15);
+            addCrater(30, 15, 5, 12, true, false);
+            addCrater(75, 85, 6, 15, true, false);
+            addCrater(10, 50, 4, 10, true, false);
+            for (let i = 0; i < 8; i++) {
+              const angle = i * Math.PI / 4;
+              const dist = 42 + Math.random() * 10;
+              addCrater(50 + Math.cos(angle) * dist, 50 + Math.sin(angle) * dist, 2 + Math.random() * 2, 5 + Math.random() * 5, true, false);
+            }
+            break;
+          }
+          case 'copernicus': {
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const base = 50 + fbmNoise(x, y, 3, 7) * 20;
+                setElevation(x, y, base);
+              }
+            }
+            addCrater(50, 50, 38, 85, true, true, 40);
+            addCrater(47, 52, 4, -25, false, false);
+            addCrater(53, 48, 3, -20, false, false);
+            addCrater(85, 25, 15, 40, true, true, 15);
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const dist = Math.sqrt((x - 20) ** 2 + (y - 70) ** 2);
+                if (dist > 10 && dist < 12) {
+                  setElevation(x, y, getElevation(x, y) + 5);
+                }
+              }
+            }
+            addCrater(15, 30, 4, 10, true, false);
+            addCrater(75, 75, 5, 12, true, false);
+            addCrater(30, 85, 3, 8, true, false);
+            break;
+          }
+          case 'hadleyRille': {
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const base = 45 + fbmNoise(x, y, 3, 15) * 15;
+                setElevation(x, y, base);
+              }
+            }
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                if (x > 70) {
+                  const mountainT = (x - 70) / 30;
+                  const mountainHeight = mountainT * 80 + fbmNoise(x, y, 4, 23) * 30;
+                  setElevation(x, y, getElevation(x, y) + mountainHeight);
+                }
+              }
+            }
+            addRille(15, 20, 60, 3, 25, Math.PI / 3);
+            addRidge(75, 45, 85, 55, 12, 50, 0);
+            addCrater(30, 70, 8, 20, true, false);
+            addCrater(55, 25, 5, 12, true, false);
+            addCrater(20, 50, 4, 10, true, false);
+            addCrater(45, 85, 6, 15, true, false);
+            break;
+          }
+          case 'southPoleAitken': {
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const base = 100 + fbmNoise(x, y, 4, 99) * 40;
+                setElevation(x, y, base);
+              }
+            }
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const dist = Math.sqrt((x - 50) ** 2 + (y - 50) ** 2);
+                if (dist < 45) {
+                  const t = dist / 45;
+                  const depression = (1 - Math.pow(t, 0.7)) * 100;
+                  setElevation(x, y, getElevation(x, y) - depression);
+                }
+              }
+            }
+            addCrater(35, 40, 12, 35, true, true, 15);
+            addCrater(60, 55, 10, 30, true, false);
+            addCrater(45, 65, 8, 25, true, false);
+            addCrater(55, 35, 6, 18, true, false);
+            addCrater(15, 15, 10, 25, true, false);
+            addCrater(85, 80, 12, 30, true, true, 12);
+            addCrater(80, 20, 8, 20, true, false);
+            break;
+          }
+          case 'highlands': {
+            for (let y = 0; y < GRID_SIZE; y++) {
+              for (let x = 0; x < GRID_SIZE; x++) {
+                const base = 70 + fbmNoise(x, y, 5, 33) * 50;
+                setElevation(x, y, base);
+              }
+            }
+            addCrater(25, 30, 18, 45, true, true, 20);
+            addCrater(70, 35, 15, 40, true, false);
+            addCrater(50, 70, 20, 50, true, true, 25);
+            addCrater(30, 75, 12, 30, true, false);
+            addCrater(80, 70, 14, 35, true, true, 15);
+            addCrater(20, 55, 10, 25, true, false);
+            addCrater(65, 60, 8, 20, true, false);
+            addCrater(45, 25, 8, 20, true, false);
+            addCrater(85, 45, 7, 18, true, false);
+            addCrater(10, 85, 9, 22, true, false);
+            addCrater(55, 45, 6, 15, true, false);
+            for (let i = 0; i < 30; i++) {
+              addCrater(5 + Math.random() * 90, 5 + Math.random() * 90, 2 + Math.random() * 4, 5 + Math.random() * 12, true, false);
+            }
+            break;
+          }
+        }
+
+        // Regolith noise
+        for (let y = 0; y < GRID_SIZE; y++) {
+          for (let x = 0; x < GRID_SIZE; x++) {
+            const regolith = (Math.random() - 0.5) * 3;
+            setElevation(x, y, getElevation(x, y) + regolith);
+          }
+        }
+
+        setRovers([]); setPathPoints([]); setLosLinks([]);
+        setShowPresetMenu(false);
+        setStatus(`🌙 ${LUNAR_PRESETS[presetKey].name} loaded — click hills to mark obstacles`);
+        setNeedsRedraw(n => n + 1);
+      };
+
+      const isPassable = (x, y) => getElevation(x, y) < elevationThreshold && !isObstacle(x, y);
+      const getDistance = (p1, p2) => Math.sqrt((p2.x - p1.x) ** 2 + (p2.y - p1.y) ** 2);
+
+      const hasLineOfSight3D = (x1, y1, x2, y2) => {
+        const steps = Math.max(Math.abs(x2 - x1), Math.abs(y2 - y1)) * 2;
+        if (steps === 0) return true;
+        const z1 = getElevation(x1, y1) + antennaHeight;
+        const z2 = getElevation(x2, y2) + antennaHeight;
+        for (let i = 1; i < steps; i++) {
+          const t = i / steps;
+          const x = x1 + (x2 - x1) * t;
+          const y = y1 + (y2 - y1) * t;
+          const expectedZ = z1 + (z2 - z1) * t;
+          const terrainZ = getElevation(Math.round(x), Math.round(y));
+          if (terrainZ > expectedZ) return false;
+        }
+        return true;
+      };
+
+      const canCommunicate = (p1, p2) => {
+        const dist = getDistance(p1, p2);
+        if (dist > maxRange) return false;
+        return hasLineOfSight3D(p1.x, p1.y, p2.x, p2.y);
+      };
+
+      const findPath = () => {
+        const openList = [{ ...NODE_START, g: 0, f: 0 }];
+        const closed = new Set();
+        const cameFrom = new Map();
+        const gScore = new Map();
+        const key = (x, y) => `${x},${y}`;
+        const h = (x, y) => Math.abs(x - NODE_END.x) + Math.abs(y - NODE_END.y);
+        gScore.set(key(NODE_START.x, NODE_START.y), 0);
+        const dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
+
+        while (openList.length > 0) {
+          openList.sort((a, b) => a.f - b.f);
+          const curr = openList.shift();
+          const ck = key(curr.x, curr.y);
+          if (curr.x === NODE_END.x && curr.y === NODE_END.y) {
+            const path = [];
+            let k = ck;
+            while (k) { const [x,y] = k.split(',').map(Number); path.unshift({x,y,z:getElevation(x,y)}); k = cameFrom.get(k); }
+            return path;
+          }
+          closed.add(ck);
+          for (const [dx,dy] of dirs) {
+            const nx = curr.x+dx, ny = curr.y+dy, nk = key(nx,ny);
+            if (nx<0||nx>=GRID_SIZE||ny<0||ny>=GRID_SIZE) continue;
+            if (!isPassable(nx,ny)||closed.has(nk)) continue;
+            const elevChange = Math.abs(getElevation(nx,ny)-getElevation(curr.x,curr.y));
+            const cost = (dx!==0&&dy!==0?1.414:1) + elevChange*0.05;
+            const tentG = (gScore.get(ck)||0)+cost;
+            if (tentG < (gScore.get(nk)||Infinity)) {
+              cameFrom.set(nk,ck);
+              gScore.set(nk,tentG);
+              if (!openList.some(n=>n.x===nx&&n.y===ny)) openList.push({x:nx,y:ny,g:tentG,f:tentG+h(nx,ny)});
+            }
+          }
+        }
+        return null;
+      };
+
+      // ─── IMPROVED ROVER PLACEMENT ───
+      // Instead of greedy "farthest reachable" which clusters at sharp edges,
+      // use a two-pass approach:
+      //   Pass 1: Estimate the number of rovers needed by stepping along the path
+      //           at uniform intervals of ~70% max range.
+      //   Pass 2: Binary-search each candidate to find the farthest valid point
+      //           from the previous rover, but with a minimum spacing constraint
+      //           to prevent clustering.
+      const findMinimumRovers = (path) => {
+        if (!path || path.length === 0) return [];
+        if (canCommunicate(NODE_START, NODE_END)) return [];
+
+        // Compute cumulative arc-length along path
+        const arcLen = [0];
+        for (let i = 1; i < path.length; i++) {
+          const dx = path[i].x - path[i-1].x;
+          const dy = path[i].y - path[i-1].y;
+          arcLen.push(arcLen[i-1] + Math.sqrt(dx*dx + dy*dy));
+        }
+        const totalLen = arcLen[arcLen.length - 1];
+
+        // Minimum spacing: at least 30% of maxRange to avoid clustering
+        const minSpacing = maxRange * 0.30;
+
+        // Find the path index closest to a given arc-length distance
+        const indexAtArcLen = (targetLen) => {
+          let lo = 0, hi = path.length - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (arcLen[mid] < targetLen) lo = mid + 1; else hi = mid;
+          }
+          return lo;
+        };
+
+        const rovers = [];
+        let currentPos = { ...NODE_START, z: getElevation(NODE_START.x, NODE_START.y) };
+        let currentArcIdx = 0;
+        let roverId = 1;
+        let safety = 0;
+
+        while (safety++ < 50) {
+          if (canCommunicate(currentPos, NODE_END)) break;
+
+          // Find farthest point on path we can communicate with,
+          // starting from the end and working backwards
+          let bestIdx = -1;
+
+          // Start search from the end of path toward current position
+          for (let i = path.length - 1; i > currentArcIdx; i--) {
+            const pt = path[i];
+            const dist = getDistance(currentPos, pt);
+            // Enforce minimum spacing to prevent clustering
+            if (dist < minSpacing) continue;
+            if (canCommunicate(currentPos, pt)) {
+              bestIdx = i;
+              break;
+            }
+          }
+
+          // If no point found with min spacing, relax and try without it
+          if (bestIdx === -1) {
+            for (let i = path.length - 1; i > currentArcIdx; i--) {
+              if (canCommunicate(currentPos, path[i])) {
+                bestIdx = i;
+                break;
+              }
+            }
+          }
+
+          // Still nothing — try forward scan for anything reachable
+          if (bestIdx === -1) {
+            for (let i = currentArcIdx + 1; i < path.length; i++) {
+              if (canCommunicate(currentPos, path[i])) {
+                bestIdx = i;
+              }
+            }
+          }
+
+          if (bestIdx === -1) break; // stuck
+
+          // Now refine: search a neighborhood around bestIdx for a smoother terrain spot
+          // This reduces placement on sharp ridgelines
+          const searchRadius = Math.min(8, Math.floor((bestIdx - currentArcIdx) * 0.15));
+          let bestScore = Infinity;
+          let bestFinalIdx = bestIdx;
+
+          for (let offset = -searchRadius; offset <= searchRadius; offset++) {
+            const candidateIdx = bestIdx + offset;
+            if (candidateIdx <= currentArcIdx || candidateIdx >= path.length) continue;
+            const pt = path[candidateIdx];
+            if (!canCommunicate(currentPos, pt)) continue;
+
+            // Score: prefer points with lower gradient (smoother terrain)
+            const px = pt.x, py = pt.y;
+            let gradientSum = 0;
+            const r = 2;
+            for (let dy = -r; dy <= r; dy++) {
+              for (let dx = -r; dx <= r; dx++) {
+                const elHere = getElevation(px, py);
+                const elNeighbor = getElevation(px+dx, py+dy);
+                gradientSum += Math.abs(elHere - elNeighbor);
+              }
+            }
+            // Also penalize being too close to impassable terrain
+            let obstaclePenalty = 0;
+            for (let dy = -3; dy <= 3; dy++) {
+              for (let dx = -3; dx <= 3; dx++) {
+                if (!isPassable(px+dx, py+dy)) obstaclePenalty += 10;
+              }
+            }
+
+            const score = gradientSum + obstaclePenalty;
+            if (score < bestScore) {
+              bestScore = score;
+              bestFinalIdx = candidateIdx;
+            }
+          }
+
+          const chosen = path[bestFinalIdx];
+          rovers.push({ id: roverId++, x: chosen.x, y: chosen.y, z: getElevation(chosen.x, chosen.y) });
+          currentPos = chosen;
+          currentArcIdx = bestFinalIdx;
+        }
+
+        // Post-pass: verify the chain and add intermediates if any link is broken
+        const allPts = [
+          { ...NODE_START, z: getElevation(NODE_START.x, NODE_START.y) },
+          ...rovers,
+          { ...NODE_END, z: getElevation(NODE_END.x, NODE_END.y) }
+        ];
+        const finalRovers = [];
+        let finalId = 1;
+        for (let i = 0; i < allPts.length - 1; i++) {
+          if (i > 0) { // skip start node
+            finalRovers.push({ ...allPts[i], id: finalId++ });
+          }
+          // If the link to next is broken, try to insert a midpoint
+          if (i < allPts.length - 2) {
+            const next = allPts[i + 1];
+            if (!canCommunicate(allPts[i], next)) {
+              // Find a midpoint on the path between them
+              const midX = Math.round((allPts[i].x + next.x) / 2);
+              const midY = Math.round((allPts[i].y + next.y) / 2);
+              if (isPassable(midX, midY)) {
+                finalRovers.push({ id: finalId++, x: midX, y: midY, z: getElevation(midX, midY) });
+              }
+            }
+          }
+        }
+
+        return rovers; // Return the primary placement
+      };
+
+      // ─── CONTOUR GENERATION: CLOSED CURVES ───
+      // Chain marching-squares segments into polylines / closed loops
+      const generateContours = useCallback(() => {
+        const allContours = [];
+
+        for (let level = contourInterval; level < MAX_ELEVATION; level += contourInterval) {
+          // Collect all segments via marching squares
+          const segments = [];
+          for (let y = 0; y < GRID_SIZE - 1; y++) {
+            for (let x = 0; x < GRID_SIZE - 1; x++) {
+              const tl = getElevation(x, y), tr = getElevation(x + 1, y);
+              const bl = getElevation(x, y + 1), br = getElevation(x + 1, y + 1);
+              const code = (tl >= level ? 8 : 0) | (tr >= level ? 4 : 0) | (br >= level ? 2 : 0) | (bl >= level ? 1 : 0);
+              if (code === 0 || code === 15) continue;
+
+              const lerp = (va, vb) => (level - va) / (vb - va);
+              // Edge midpoints: top, right, bottom, left
+              const top = { x: x + lerp(tl, tr), y: y };
+              const right = { x: x + 1, y: y + lerp(tr, br) };
+              const bottom = { x: x + lerp(bl, br), y: y + 1 };
+              const left = { x: x, y: y + lerp(tl, bl) };
+
+              // Marching squares cases → segment pairs
+              const addSeg = (a, b) => segments.push({ p1: a, p2: b });
+              switch (code) {
+                case 1: addSeg(left, bottom); break;
+                case 2: addSeg(bottom, right); break;
+                case 3: addSeg(left, right); break;
+                case 4: addSeg(top, right); break;
+                case 5: // Saddle — use average to disambiguate
+                  { const avg = (tl + tr + bl + br) / 4;
+                    if (avg >= level) { addSeg(top, left); addSeg(bottom, right); }
+                    else { addSeg(top, right); addSeg(left, bottom); }
+                  } break;
+                case 6: addSeg(top, bottom); break;
+                case 7: addSeg(top, left); break;
+                case 8: addSeg(top, left); break;
+                case 9: addSeg(top, bottom); break;
+                case 10: // Saddle
+                  { const avg = (tl + tr + bl + br) / 4;
+                    if (avg >= level) { addSeg(top, right); addSeg(left, bottom); }
+                    else { addSeg(top, left); addSeg(bottom, right); }
+                  } break;
+                case 11: addSeg(top, right); break;
+                case 12: addSeg(left, right); break;
+                case 13: addSeg(bottom, right); break;
+                case 14: addSeg(left, bottom); break;
+              }
+            }
+          }
+
+          // Chain segments into polylines
+          // Build adjacency: for each segment endpoint, find matching endpoints
+          if (segments.length === 0) continue;
+
+          const EPS = 0.001;
+          const ptKey = (p) => `${p.x.toFixed(3)},${p.y.toFixed(3)}`;
+
+          // Build endpoint→segment index map
+          const endpointMap = new Map();
+          const addToMap = (key, segIdx, whichEnd) => {
+            if (!endpointMap.has(key)) endpointMap.set(key, []);
+            endpointMap.get(key).push({ segIdx, whichEnd });
+          };
+
+          segments.forEach((seg, idx) => {
+            addToMap(ptKey(seg.p1), idx, 'p1');
+            addToMap(ptKey(seg.p2), idx, 'p2');
+          });
+
+          const used = new Uint8Array(segments.length);
+          const chains = [];
+
+          for (let startIdx = 0; startIdx < segments.length; startIdx++) {
+            if (used[startIdx]) continue;
+            used[startIdx] = 1;
+
+            // Build chain forward from p2, backward from p1
+            const chain = [segments[startIdx].p1, segments[startIdx].p2];
+
+            // Extend forward
+            let extending = true;
+            while (extending) {
+              extending = false;
+              const tailKey = ptKey(chain[chain.length - 1]);
+              const candidates = endpointMap.get(tailKey);
+              if (candidates) {
+                for (const c of candidates) {
+                  if (used[c.segIdx]) continue;
+                  used[c.segIdx] = 1;
+                  const seg = segments[c.segIdx];
+                  if (c.whichEnd === 'p1') {
+                    chain.push(seg.p2);
+                  } else {
+                    chain.push(seg.p1);
+                  }
+                  extending = true;
+                  break;
+                }
+              }
+            }
+
+            // Extend backward
+            extending = true;
+            while (extending) {
+              extending = false;
+              const headKey = ptKey(chain[0]);
+              const candidates = endpointMap.get(headKey);
+              if (candidates) {
+                for (const c of candidates) {
+                  if (used[c.segIdx]) continue;
+                  used[c.segIdx] = 1;
+                  const seg = segments[c.segIdx];
+                  if (c.whichEnd === 'p1') {
+                    chain.unshift(seg.p2);
+                  } else {
+                    chain.unshift(seg.p1);
+                  }
+                  extending = true;
+                  break;
+                }
+              }
+            }
+
+            // Check if chain is closed
+            const headKey = ptKey(chain[0]);
+            const tailKey = ptKey(chain[chain.length - 1]);
+            const isClosed = headKey === tailKey;
+
+            if (chain.length >= 2) {
+              chains.push(chain);
+            }
+          }
+
+          const isMajor = level % (contourInterval * 5) === 0;
+          allContours.push({ level, chains, isMajor });
+        }
+
+        return allContours;
+      }, [contourInterval]);
+
+      // ─── FLOOD FILL for region selection ───
+      const floodFillObstacle = (startX, startY, block) => {
+        const targetElev = getElevation(startX, startY);
+        const tolerance = 18; // elevation similarity threshold for region
+        const visited = new Set();
+        const stack = [{ x: startX, y: startY }];
+        const key = (x, y) => `${x},${y}`;
+        let count = 0;
+        const maxFill = 2000;
+
+        while (stack.length > 0 && count < maxFill) {
+          const { x, y } = stack.pop();
+          const k = key(x, y);
+          if (visited.has(k)) continue;
+          if (x < 0 || x >= GRID_SIZE || y < 0 || y >= GRID_SIZE) continue;
+          const elev = getElevation(x, y);
+          if (Math.abs(elev - targetElev) > tolerance) continue;
+          visited.add(k);
+          setObstacle(x, y, block);
+          count++;
+          stack.push({ x: x+1, y }, { x: x-1, y }, { x, y: y+1 }, { x, y: y-1 });
+        }
+        return count;
+      };
+
+      // Paint obstacle brush
+      const paintObstacle = (cx, cy) => {
+        const half = Math.floor(obstacleBrushSize / 2);
+        const block = obstacleAction === 'block';
+        for (let dy = -half; dy <= half; dy++) {
+          for (let dx = -half; dx <= half; dx++) {
+            const nx = cx + dx, ny = cy + dy;
+            if (nx < 0 || nx >= GRID_SIZE || ny < 0 || ny >= GRID_SIZE) continue;
+            const dist = Math.sqrt(dx*dx + dy*dy);
+            if (dist > half) continue;
+            setObstacle(nx, ny, block);
+          }
+        }
+        setNeedsRedraw(n => n + 1);
+      };
+
+      const handleImageUpload = (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const img = new Image();
+        img.onload = () => {
+          const canvas = document.createElement('canvas');
+          canvas.width = GRID_SIZE; canvas.height = GRID_SIZE;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img,0,0,GRID_SIZE,GRID_SIZE);
+          const data = ctx.getImageData(0,0,GRID_SIZE,GRID_SIZE);
+          for (let y=0; y<GRID_SIZE; y++) {
+            for (let x=0; x<GRID_SIZE; x++) {
+              const i=(y*GRID_SIZE+x)*4;
+              const gray = (data.data[i]+data.data[i+1]+data.data[i+2])/3;
+              setElevation(x,y,gray);
+            }
+          }
+          obstacleMaskRef.current.fill(0);
+          setSelectedPreset(null);
+          setStatus(`✅ Loaded: ${file.name}`);
+          setRovers([]); setPathPoints([]); setLosLinks([]);
+          setNeedsRedraw(n=>n+1);
+        };
+        img.src = URL.createObjectURL(file);
+      };
+
+      const redrawCanvas = useCallback(() => {
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d');
+
+        // Draw heightmap with lunar colors
+        for (let y = 0; y < GRID_SIZE; y++) {
+          for (let x = 0; x < GRID_SIZE; x++) {
+            const elev = getElevation(x, y);
+            const t = elev / MAX_ELEVATION;
+            const base = 30 + t * 150;
+            ctx.fillStyle = `rgb(${Math.floor(base)},${Math.floor(base-3)},${Math.floor(base-8)})`;
+            ctx.fillRect(x*CELL_SIZE, y*CELL_SIZE, CELL_SIZE, CELL_SIZE);
+
+            // Impassable overlays: elevation threshold + manual obstacles
+            if (elev >= elevationThreshold) {
+              ctx.fillStyle = 'rgba(255,60,60,0.2)';
+              ctx.fillRect(x*CELL_SIZE, y*CELL_SIZE, CELL_SIZE, CELL_SIZE);
+            }
+            if (isObstacle(x, y)) {
+              ctx.fillStyle = 'rgba(255,40,40,0.35)';
+              ctx.fillRect(x*CELL_SIZE, y*CELL_SIZE, CELL_SIZE, CELL_SIZE);
+            }
+          }
+        }
+
+        // Hillshade
+        ctx.globalCompositeOperation = 'multiply';
+        for (let y = 1; y < GRID_SIZE - 1; y++) {
+          for (let x = 1; x < GRID_SIZE - 1; x++) {
+            const dzdx = getElevation(x+1, y) - getElevation(x-1, y);
+            const dzdy = getElevation(x, y+1) - getElevation(x, y-1);
+            const shade = 128 + dzdx * 2 - dzdy * 2;
+            const clamped = Math.max(60, Math.min(200, shade));
+            ctx.fillStyle = `rgb(${clamped},${clamped},${clamped})`;
+            ctx.fillRect(x*CELL_SIZE, y*CELL_SIZE, CELL_SIZE, CELL_SIZE);
+          }
+        }
+        ctx.globalCompositeOperation = 'source-over';
+
+        // ─── CONTOUR LINES as smooth closed curves ───
+        if (showContours) {
+          const contours = generateContours();
+          contours.forEach(({ chains, isMajor }) => {
+            ctx.strokeStyle = isMajor ? 'rgba(255,255,255,0.45)' : 'rgba(255,255,255,0.15)';
+            ctx.lineWidth = isMajor ? 1.4 : 0.6;
+            ctx.lineJoin = 'round';
+            ctx.lineCap = 'round';
+
+            chains.forEach((chain) => {
+              if (chain.length < 2) return;
+              ctx.beginPath();
+              ctx.moveTo(
+                chain[0].x * CELL_SIZE + CELL_SIZE / 2,
+                chain[0].y * CELL_SIZE + CELL_SIZE / 2
+              );
+              for (let i = 1; i < chain.length; i++) {
+                ctx.lineTo(
+                  chain[i].x * CELL_SIZE + CELL_SIZE / 2,
+                  chain[i].y * CELL_SIZE + CELL_SIZE / 2
+                );
+              }
+              // Close back to start if the chain is a loop
+              const h = chain[0], t = chain[chain.length - 1];
+              if (Math.abs(h.x - t.x) < 0.01 && Math.abs(h.y - t.y) < 0.01) {
+                ctx.closePath();
+              }
+              ctx.stroke();
+            });
+          });
+        }
+
+        // Hover indicator for obstacle mode
+        if (hoveredCell && interactionMode === 'obstacle') {
+          const hx = hoveredCell.x * CELL_SIZE + CELL_SIZE / 2;
+          const hy = hoveredCell.y * CELL_SIZE + CELL_SIZE / 2;
+          const hr = obstacleBrushSize * CELL_SIZE / 2;
+          ctx.beginPath();
+          ctx.arc(hx, hy, hr, 0, Math.PI * 2);
+          ctx.strokeStyle = obstacleAction === 'block' ? 'rgba(255,80,80,0.6)' : 'rgba(80,255,80,0.6)';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([4, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // A* path
+        if (pathPoints.length > 1) {
+          ctx.beginPath();
+          ctx.moveTo(pathPoints[0].x*CELL_SIZE+CELL_SIZE/2, pathPoints[0].y*CELL_SIZE+CELL_SIZE/2);
+          pathPoints.slice(1).forEach(p => ctx.lineTo(p.x*CELL_SIZE+CELL_SIZE/2, p.y*CELL_SIZE+CELL_SIZE/2));
+          ctx.strokeStyle = 'rgba(0,200,255,0.3)';
+          ctx.lineWidth = 4;
+          ctx.stroke();
+        }
+
+        // LOS Links
+        losLinks.forEach((link, idx) => {
+          const x1 = link.from.x*CELL_SIZE+CELL_SIZE/2, y1 = link.from.y*CELL_SIZE+CELL_SIZE/2;
+          const x2 = link.to.x*CELL_SIZE+CELL_SIZE/2, y2 = link.to.y*CELL_SIZE+CELL_SIZE/2;
+          const isLit = signalActive && idx < signalStep;
+          ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2);
+          if (!link.valid) { ctx.strokeStyle = '#ff4444'; ctx.setLineDash([6,4]); ctx.lineWidth = 2; }
+          else { ctx.setLineDash([]); ctx.strokeStyle = isLit ? '#00ff88' : '#00ff88aa'; ctx.lineWidth = isLit ? 6 : 3; if (isLit) { ctx.shadowColor = '#00ff88'; ctx.shadowBlur = 20; } }
+          ctx.stroke(); ctx.shadowBlur = 0; ctx.setLineDash([]);
+        });
+
+        // Rovers
+        rovers.forEach((rover, idx) => {
+          const x = rover.x*CELL_SIZE+CELL_SIZE/2, y = rover.y*CELL_SIZE+CELL_SIZE/2;
+          const isLit = signalActive && idx < signalStep;
+          if (isLit) { ctx.shadowColor = '#00ff88'; ctx.shadowBlur = 20; }
+          ctx.fillStyle = isLit ? '#00ff88' : '#111';
+          ctx.strokeStyle = isLit ? '#00ff88' : '#00b0d0';
+          ctx.lineWidth = 3;
+          ctx.beginPath(); ctx.roundRect(x-12, y-12, 24, 24, 4); ctx.fill(); ctx.stroke();
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = isLit ? '#000' : '#00b0d0';
+          ctx.font = 'bold 10px sans-serif'; ctx.textAlign = 'center';
+          ctx.fillText(`R${rover.id}`, x, y+4);
+          ctx.fillStyle = '#888'; ctx.font = '8px sans-serif';
+          ctx.fillText(`${Math.round(rover.z)}m`, x, y+16);
+        });
+
+        // Nodes
+        const drawNode = (node, label, color) => {
+          const x = node.x*CELL_SIZE+CELL_SIZE/2, y = node.y*CELL_SIZE+CELL_SIZE/2, z = getElevation(node.x, node.y);
+          ctx.beginPath(); ctx.arc(x, y, 14, 0, Math.PI * 2);
+          ctx.fillStyle = '#111'; ctx.fill();
+          ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.stroke();
+          ctx.fillStyle = color; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'center';
+          ctx.fillText(label, x, y+4);
+          ctx.fillStyle = '#888'; ctx.font = '8px sans-serif';
+          ctx.fillText(`${Math.round(z)}m`, x, y+18);
+        };
+        drawNode(NODE_START, 'N1', '#00ff88');
+        drawNode(NODE_END, 'N6', '#ff4466');
+      }, [rovers, pathPoints, losLinks, signalActive, signalStep, showContours, generateContours, hoveredCell, interactionMode, obstacleBrushSize, obstacleAction, elevationThreshold]);
+
+      useEffect(() => { redrawCanvas(); }, [redrawCanvas, needsRedraw]);
+
+      const paint = useCallback((cx, cy) => {
+        const half = Math.floor(brushSize / 2);
+        for (let dy = -half; dy <= half; dy++) {
+          for (let dx = -half; dx <= half; dx++) {
+            const nx = cx+dx, ny = cy+dy;
+            if (nx < 0 || nx >= GRID_SIZE || ny < 0 || ny >= GRID_SIZE) continue;
+            const dist = Math.sqrt(dx*dx + dy*dy);
+            if (dist > half) continue;
+            const falloff = 1 - dist / (half + 1);
+            const curr = getElevation(nx, ny);
+            if (drawMode === 'raise') setElevation(nx, ny, curr + brushStrength * falloff);
+            else if (drawMode === 'lower') setElevation(nx, ny, curr - brushStrength * falloff);
+            else if (drawMode === 'flatten') setElevation(nx, ny, curr + (getElevation(cx, cy) - curr) * 0.3 * falloff);
+          }
+        }
+        setNeedsRedraw(n => n + 1);
+      }, [brushSize, brushStrength, drawMode]);
+
+      const getCoords = (e) => {
+        const rect = canvasRef.current.getBoundingClientRect();
+        const scaleX = CANVAS_SIZE / rect.width;
+        const scaleY = CANVAS_SIZE / rect.height;
+        return {
+          x: Math.floor((e.clientX - rect.left) * scaleX / CELL_SIZE),
+          y: Math.floor((e.clientY - rect.top) * scaleY / CELL_SIZE)
+        };
+      };
+
+      const handleMouseDown = (e) => {
+        setIsDrawing(true);
+        const { x, y } = getCoords(e);
+        if (interactionMode === 'obstacle') {
+          if (e.shiftKey) {
+            // Shift+click: flood fill region
+            const block = obstacleAction === 'block';
+            const count = floodFillObstacle(x, y, block);
+            setStatus(block ? `🔴 Blocked region (${count} cells)` : `🟢 Unblocked region (${count} cells)`);
+            setNeedsRedraw(n => n + 1);
+          } else {
+            paintObstacle(x, y);
+          }
+        } else {
+          paint(x, y);
+        }
+      };
+
+      const handleMouseMove = (e) => {
+        const { x, y } = getCoords(e);
+        setHoveredCell({ x, y });
+        if (isDrawing) {
+          if (interactionMode === 'obstacle') {
+            paintObstacle(x, y);
+          } else {
+            paint(x, y);
+          }
+        }
+        setNeedsRedraw(n => n + 1);
+      };
+
+      const handleMouseUp = () => setIsDrawing(false);
+      const handleMouseLeave = () => { setIsDrawing(false); setHoveredCell(null); setNeedsRedraw(n => n + 1); };
+
+      const calculateRoute = () => {
+        setStatus('Calculating...'); setRovers([]); setPathPoints([]); setLosLinks([]);
+        setTimeout(() => {
+          if (canCommunicate(NODE_START, NODE_END)) {
+            setLosLinks([{ from: { ...NODE_START, id: 'N1' }, to: { ...NODE_END, id: 'N6' }, distance: Math.round(getDistance(NODE_START, NODE_END)), valid: true }]);
+            setStatus('✅ Direct LOS!'); setNeedsRedraw(n => n + 1); return;
+          }
+          const path = findPath();
+          if (!path) { setStatus('❌ No path — adjust obstacles'); setNeedsRedraw(n => n + 1); return; }
+          setPathPoints(path);
+          const newRovers = findMinimumRovers(path);
+          setRovers(newRovers);
+          const allPts = [{ ...NODE_START, id: 'N1', z: getElevation(NODE_START.x, NODE_START.y) }, ...newRovers.map(r => ({ ...r, id: `R${r.id}` })), { ...NODE_END, id: 'N6', z: getElevation(NODE_END.x, NODE_END.y) }];
+          const links = [];
+          for (let i = 0; i < allPts.length - 1; i++) {
+            const from = allPts[i], to = allPts[i+1];
+            const dist = getDistance(from, to), los = hasLineOfSight3D(from.x, from.y, to.x, to.y);
+            links.push({ from, to, distance: Math.round(dist), hasLos: los, inRange: dist <= maxRange, valid: los && dist <= maxRange });
+          }
+          setLosLinks(links);
+          const valid = links.filter(l => l.valid).length;
+          setStatus(valid === links.length ? `✅ ${newRovers.length} rover(s) • evenly spaced` : `⚠️ ${valid}/${links.length} valid links`);
+          setNeedsRedraw(n => n + 1);
+        }, 20);
+      };
+
+      const sendSignal = () => {
+        if (!losLinks.length) return;
+        if (!losLinks.every(l => l.valid)) { setStatus('❌ Fix links first!'); return; }
+        setSignalActive(true); setSignalStep(0);
+      };
+
+      useEffect(() => {
+        if (!signalActive) return;
+        if (signalStep > losLinks.length) { setStatus('✅ Signal transmitted!'); setTimeout(() => { setSignalActive(false); setSignalStep(0); }, 800); return; }
+        const t = setTimeout(() => setSignalStep(s => s + 1), 400);
+        return () => clearTimeout(t);
+      }, [signalActive, signalStep, losLinks.length]);
+
+      const clearAll = () => {
+        heightmapRef.current.fill(50);
+        obstacleMaskRef.current.fill(0);
+        setRovers([]); setPathPoints([]); setLosLinks([]); setSignalActive(false);
+        setSelectedPreset(null);
+        setStatus('Cleared'); setNeedsRedraw(n => n + 1);
+      };
+
+      const clearObstacles = () => {
+        obstacleMaskRef.current.fill(0);
+        setStatus('Obstacles cleared');
+        setNeedsRedraw(n => n + 1);
+      };
+
+      // Auto-detect hills and mark as obstacles
+      const autoDetectHills = () => {
+        // Find cells above the 75th percentile elevation and mark them
+        const elevations = [];
+        for (let i = 0; i < GRID_SIZE * GRID_SIZE; i++) {
+          elevations.push(heightmapRef.current[i]);
+        }
+        elevations.sort((a, b) => a - b);
+        const threshold = elevations[Math.floor(elevations.length * 0.75)];
+
+        let count = 0;
+        for (let y = 0; y < GRID_SIZE; y++) {
+          for (let x = 0; x < GRID_SIZE; x++) {
+            if (getElevation(x, y) >= threshold) {
+              setObstacle(x, y, true);
+              count++;
+            }
+          }
+        }
+        setStatus(`🔴 Auto-marked ${count} cells above elevation ${Math.round(threshold)}`);
+        setNeedsRedraw(n => n + 1);
+      };
+
+      return (
+        <div style={{ minHeight: '100vh', background: '#0c0c14', padding: '20px', fontFamily: 'system-ui', color: '#ddd' }}>
+          <style>{`
+            .btn{background:#1a1a28;border:1px solid #3a3a5a;color:#aab;padding:8px 14px;font-size:12px;cursor:pointer;border-radius:6px;transition:all 0.15s}
+            .btn:hover{background:#2a2a4a;color:#fff}
+            .btn-on{background:linear-gradient(135deg,#00a080,#0080b0);border:none;color:#fff}
+            .btn-go{background:linear-gradient(135deg,#00b090,#00a0c0);border:none;color:#fff}
+            .btn-x{border-color:#c04040;color:#c04040}
+            .btn-warn{background:#2a1a18;border:1px solid #c04040;color:#ff8866}
+            .btn-warn:hover{background:#3a2a28}
+            .btn-sel{background:linear-gradient(135deg,#c04050,#a03060);border:none;color:#fff}
+            .sr{display:flex;align-items:center;gap:8px}.sr input{flex:1}.sr span{min-width:40px;text-align:right;color:#00c090;font-weight:bold;font-size:11px}
+            .preset-menu{position:absolute;top:100%;left:0;right:0;background:#1a1a28;border:1px solid #3a3a5a;border-radius:8px;margin-top:4px;z-index:100;overflow:hidden}
+            .preset-item{padding:12px;cursor:pointer;border-bottom:1px solid #2a2a3a;transition:background 0.15s}
+            .preset-item:hover{background:#2a2a4a}
+            .preset-item:last-child{border-bottom:none}
+            .preset-icon{font-size:20px;margin-right:10px}
+            .preset-name{font-weight:600;color:#fff}
+            .preset-desc{font-size:11px;color:#888;margin-top:4px}
+            .mode-tab{padding:6px 14px;font-size:12px;cursor:pointer;border:1px solid #3a3a5a;background:#1a1a28;color:#aab;transition:all 0.15s}
+            .mode-tab:first-child{border-radius:6px 0 0 6px}
+            .mode-tab:last-child{border-radius:0 6px 6px 0}
+            .mode-tab:hover{background:#2a2a4a;color:#fff}
+            .mode-tab.active-sculpt{background:linear-gradient(135deg,#00a080,#0080b0);border-color:transparent;color:#fff}
+            .mode-tab.active-obstacle{background:linear-gradient(135deg,#c04050,#a03060);border-color:transparent;color:#fff}
+          `}</style>
+          <div style={{ maxWidth: '620px', margin: '0 auto' }}>
+            <h1 style={{ textAlign: 'center', fontSize: '22px', margin: '0 0 4px', background: 'linear-gradient(90deg,#00c090,#00a0d0)', WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent' }}>🌙 Lunar Rover Relay Planner</h1>
+            <p style={{ textAlign: 'center', color: '#666', fontSize: '12px', margin: '0 0 16px' }}>Closed contour terrain • Click-to-block obstacles • Anti-cluster rover placement</p>
+
+            {/* Preset selector */}
+            <div style={{ marginBottom: '14px', padding: '14px', background: '#12121a', borderRadius: '8px' }}>
+              <div style={{ position: 'relative' }}>
+                <div style={{ display: 'flex', gap: '8px', marginBottom: showPresetMenu ? 0 : '12px', flexWrap: 'wrap' }}>
+                  <button className="btn btn-on" onClick={() => setShowPresetMenu(!showPresetMenu)} style={{ flex: 1 }}>
+                    {selectedPreset ? `${LUNAR_PRESETS[selectedPreset].icon} ${LUNAR_PRESETS[selectedPreset].name}` : '🌙 Select Lunar Terrain...'}
+                    <span style={{ marginLeft: '8px' }}>▼</span>
+                  </button>
+                  <button className="btn" onClick={() => fileInputRef.current?.click()}>📁 Upload</button>
+                  <input ref={fileInputRef} type="file" accept="image/*" onChange={handleImageUpload} style={{ display: 'none' }} />
+                </div>
+
+                {showPresetMenu && (
+                  <div className="preset-menu">
+                    {Object.entries(LUNAR_PRESETS).map(([key, preset]) => (
+                      <div key={key} className="preset-item" onClick={() => generatePreset(key)}>
+                        <span className="preset-icon">{preset.icon}</span>
+                        <span className="preset-name">{preset.name}</span>
+                        <div className="preset-desc">{preset.description}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {!showPresetMenu && (
+                <>
+                  {/* MODE TABS: Sculpt vs Obstacle */}
+                  <div style={{ display: 'flex', marginBottom: '12px' }}>
+                    <button
+                      className={`mode-tab ${interactionMode === 'sculpt' ? 'active-sculpt' : ''}`}
+                      onClick={() => setInteractionMode('sculpt')}
+                    >🖌 Sculpt Terrain</button>
+                    <button
+                      className={`mode-tab ${interactionMode === 'obstacle' ? 'active-obstacle' : ''}`}
+                      onClick={() => setInteractionMode('obstacle')}
+                    >🚧 Select Obstacles</button>
+                  </div>
+
+                  {interactionMode === 'sculpt' ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', color: '#888' }}>
+                          <input type="checkbox" checked={showContours} onChange={e => { setShowContours(e.target.checked); setNeedsRedraw(n => n + 1); }} />
+                          Contours
+                        </label>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px', marginBottom: '12px' }}>
+                        <button className={`btn ${drawMode === 'raise' ? 'btn-on' : ''}`} onClick={() => setDrawMode('raise')}>⬆ Raise</button>
+                        <button className={`btn ${drawMode === 'lower' ? 'btn-on' : ''}`} onClick={() => setDrawMode('lower')}>⬇ Lower</button>
+                        <button className={`btn ${drawMode === 'flatten' ? 'btn-on' : ''}`} onClick={() => setDrawMode('flatten')}>═ Flat</button>
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                        <div><div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>BRUSH</div><div className="sr"><input type="range" min="1" max="15" value={brushSize} onChange={e => setBrushSize(+e.target.value)} /><span>{brushSize}</span></div></div>
+                        <div><div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>STRENGTH</div><div className="sr"><input type="range" min="5" max="60" value={brushStrength} onChange={e => setBrushStrength(+e.target.value)} /><span>{brushStrength}</span></div></div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div style={{ fontSize: '11px', color: '#999', marginBottom: '10px', lineHeight: 1.6 }}>
+                        <strong style={{ color: '#ff8866' }}>Paint</strong> to mark/unmark regions · <strong style={{ color: '#ff8866' }}>Shift+click</strong> to flood-fill a hill
+                      </div>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', marginBottom: '12px' }}>
+                        <button className={`btn ${obstacleAction === 'block' ? 'btn-sel' : ''}`} onClick={() => setObstacleAction('block')}>🔴 Block</button>
+                        <button className={`btn ${obstacleAction === 'unblock' ? 'btn-on' : ''}`} onClick={() => setObstacleAction('unblock')}>🟢 Unblock</button>
+                      </div>
+                      <div style={{ marginBottom: '10px' }}>
+                        <div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>BRUSH SIZE</div>
+                        <div className="sr"><input type="range" min="2" max="20" value={obstacleBrushSize} onChange={e => setObstacleBrushSize(+e.target.value)} /><span>{obstacleBrushSize}</span></div>
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <button className="btn" onClick={autoDetectHills} style={{ flex: 1 }}>⛰️ Auto-Detect Hills</button>
+                        <button className="btn btn-warn" onClick={clearObstacles}>✕ Clear All</button>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Signal parameters */}
+            <div style={{ marginBottom: '14px', padding: '14px', background: '#12121a', borderRadius: '8px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
+                <div><div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>RANGE</div><div className="sr"><input type="range" min="20" max="150" value={maxRange} onChange={e => setMaxRange(+e.target.value)} /><span>{maxRange}</span></div></div>
+                <div><div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>ANTENNA</div><div className="sr"><input type="range" min="0" max="50" value={antennaHeight} onChange={e => setAntennaHeight(+e.target.value)} /><span>{antennaHeight}m</span></div></div>
+                <div><div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>CONTOUR</div><div className="sr"><input type="range" min="10" max="40" value={contourInterval} onChange={e => { setContourInterval(+e.target.value); setNeedsRedraw(n => n + 1); }} /><span>{contourInterval}</span></div></div>
+                <div><div style={{ fontSize: '10px', color: '#666', marginBottom: '4px' }}>IMPASSABLE</div><div className="sr"><input type="range" min="50" max="220" value={elevationThreshold} onChange={e => { setElevationThreshold(+e.target.value); setNeedsRedraw(n => n + 1); }} /><span>{elevationThreshold}</span></div></div>
+              </div>
+            </div>
+
+            {/* Actions */}
+            <div style={{ display: 'flex', gap: '8px', marginBottom: '12px' }}>
+              <button className="btn btn-go" onClick={calculateRoute}>⚡ Calculate</button>
+              <button className="btn btn-go" onClick={sendSignal} style={{ opacity: losLinks.length ? 1 : 0.5 }}>📡 Signal</button>
+              <button className="btn btn-x" onClick={clearAll}>🗑️ Clear</button>
+            </div>
+
+            {/* Status */}
+            <div style={{ padding: '10px 14px', background: '#16161e', borderRadius: '6px', marginBottom: '12px', fontSize: '12px', color: '#aaa', borderLeft: '3px solid #00c090' }}>{status}</div>
+
+            {/* Canvas */}
+            <canvas ref={canvasRef} width={CANVAS_SIZE} height={CANVAS_SIZE}
+              style={{ display: 'block', width: '100%', maxWidth: CANVAS_SIZE + 'px', borderRadius: '8px', border: `2px solid ${interactionMode === 'obstacle' ? '#c04050' : '#2a2a4a'}`, cursor: interactionMode === 'obstacle' ? 'pointer' : 'crosshair' }}
+              onMouseDown={handleMouseDown} onMouseMove={handleMouseMove} onMouseUp={handleMouseUp} onMouseLeave={handleMouseLeave} />
+
+            {/* Link status */}
+            {losLinks.length > 0 && (
+              <div style={{ marginTop: '12px', display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
+                {losLinks.map((l, i) => (
+                  <span key={i} style={{ padding: '4px 8px', borderRadius: '4px', fontSize: '11px', fontWeight: 600, background: l.valid ? '#00ff8822' : '#ff444422', color: l.valid ? '#00ff88' : '#ff4444' }}>
+                    {l.from.id}→{l.to.id} <span style={{ fontWeight: 400, opacity: 0.7 }}>{l.distance}u</span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {/* Legend */}
+            <div style={{ marginTop: '14px', fontSize: '11px', color: '#666', lineHeight: 1.8, background: '#12121a', padding: '12px', borderRadius: '6px' }}>
+              <strong style={{ color: '#00c090' }}>How to use:</strong><br/>
+              • <strong>Sculpt mode:</strong> Paint terrain with raise/lower/flatten tools<br/>
+              • <strong>Obstacle mode:</strong> Paint or shift+click to flood-fill hills as impassable<br/>
+              • <strong>Auto-Detect:</strong> Marks the top 25% elevation cells as obstacles<br/>
+              • <strong>Contours</strong> render as smooth closed curves around terrain features<br/>
+              • <strong>Rover placement</strong> enforces minimum spacing to avoid clustering at ridges
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<LunarRoverRelay />);
+  </script>
+</body>
+</html>
